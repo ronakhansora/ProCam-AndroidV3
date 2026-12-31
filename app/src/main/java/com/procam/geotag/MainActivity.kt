@@ -4,16 +4,15 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ContentValues
-import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.location.Location
-import android.location.LocationManager
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.Looper
 import android.provider.MediaStore
 import android.util.Base64
 import android.webkit.GeolocationPermissions
@@ -34,6 +33,13 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.exifinterface.media.ExifInterface
 import androidx.webkit.WebViewAssetLoader
+import com.google.android.gms.location.FusedLocationProviderClient
+import com.google.android.gms.location.LocationCallback
+import com.google.android.gms.location.LocationRequest
+import com.google.android.gms.location.LocationResult
+import com.google.android.gms.location.LocationServices
+import com.google.android.gms.location.Priority
+import com.google.android.gms.tasks.CancellationTokenSource
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
@@ -41,6 +47,9 @@ import java.io.FileOutputStream
 class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
+    private lateinit var fusedLocationClient: FusedLocationProviderClient
+    private var locationCallback: LocationCallback? = null
+    private var latestLocation: Location? = null
     private var fileUploadCallback: ValueCallback<Array<Uri>>? = null
     private var pendingWebPermissionRequest: PermissionRequest? = null
 
@@ -65,13 +74,10 @@ class MainActivity : AppCompatActivity() {
         val camGranted = grants[Manifest.permission.CAMERA] == true ||
             ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
         pendingWebPermissionRequest?.let { req ->
-            if (camGranted) {
-                req.grant(req.resources)
-            } else {
-                req.deny()
-            }
+            if (camGranted) req.grant(req.resources) else req.deny()
             pendingWebPermissionRequest = null
         }
+        startNativeLocationUpdates()
         webView.evaluateJavascript("window.onNativePermissionsUpdated && window.onNativePermissionsUpdated();", null)
     }
 
@@ -79,6 +85,7 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        fusedLocationClient = LocationServices.getFusedLocationProviderClient(this)
         webView = WebView(this)
         setContentView(webView)
 
@@ -106,6 +113,11 @@ class MainActivity : AppCompatActivity() {
                 request: WebResourceRequest
             ): WebResourceResponse? {
                 return assetLoader.shouldInterceptRequest(request.url)
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                latestLocation?.let { pushLocationToWeb(it) }
             }
         }
 
@@ -165,6 +177,73 @@ class MainActivity : AppCompatActivity() {
 
         requestAppPermissions()
         webView.loadUrl("https://appassets.androidplatform.net/assets/www/index.html")
+    }
+
+    override fun onResume() {
+        super.onResume()
+        startNativeLocationUpdates()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        stopNativeLocationUpdates()
+    }
+
+    private fun hasLocationPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(
+            this, Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED ||
+            ContextCompat.checkSelfPermission(
+                this, Manifest.permission.ACCESS_COARSE_LOCATION
+            ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startNativeLocationUpdates() {
+        if (!hasLocationPermission()) return
+        stopNativeLocationUpdates()
+
+        val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 2000L)
+            .setMinUpdateIntervalMillis(1000L)
+            .setWaitForAccurateLocation(false)
+            .build()
+
+        val cb = object : LocationCallback() {
+            override fun onLocationResult(result: LocationResult) {
+                val loc = result.lastLocation ?: return
+                latestLocation = loc
+                pushLocationToWeb(loc)
+            }
+        }
+        locationCallback = cb
+        fusedLocationClient.requestLocationUpdates(request, cb, Looper.getMainLooper())
+        requestSingleFreshFix()
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun requestSingleFreshFix() {
+        if (!hasLocationPermission()) return
+        val cts = CancellationTokenSource()
+        fusedLocationClient.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, cts.token)
+            .addOnSuccessListener { loc ->
+                if (loc != null) {
+                    latestLocation = loc
+                    pushLocationToWeb(loc)
+                }
+            }
+    }
+
+    private fun stopNativeLocationUpdates() {
+        locationCallback?.let { fusedLocationClient.removeLocationUpdates(it) }
+        locationCallback = null
+    }
+
+    private fun pushLocationToWeb(loc: Location) {
+        val altStr = if (loc.hasAltitude() && !loc.altitude.isNaN()) loc.altitude.toString() else "null"
+        val js = "window.onNativeLocationUpdate && window.onNativeLocationUpdate(${loc.latitude}, ${loc.longitude}, ${loc.accuracy}, $altStr);"
+        runOnUiThread {
+            webView.evaluateJavascript(js, null)
+        }
     }
 
     private fun requestAppPermissions() {
@@ -230,7 +309,6 @@ class MainActivity : AppCompatActivity() {
             exif.setAttribute(ExifInterface.TAG_SOFTWARE, "Pro Cam Android")
             exif.saveAttributes()
         } catch (_: Exception) {
-            // Retain JS-encoded EXIF bytes if native re-write encounters an issue
         }
         return outFile
     }
@@ -246,45 +324,27 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun requestFreshLocation() {
+            runOnUiThread {
+                startNativeLocationUpdates()
+                requestSingleFreshFix()
+            }
+        }
+
+        @JavascriptInterface
         fun getNativeLocation(): String {
             val obj = JSONObject()
-            try {
-                val hasFine = ContextCompat.checkSelfPermission(
-                    this@MainActivity, Manifest.permission.ACCESS_FINE_LOCATION
-                ) == PackageManager.PERMISSION_GRANTED
-                val hasCoarse = ContextCompat.checkSelfPermission(
-                    this@MainActivity, Manifest.permission.ACCESS_COARSE_LOCATION
-                ) == PackageManager.PERMISSION_GRANTED
-                if (!hasFine && !hasCoarse) {
-                    obj.put("ok", false)
-                    obj.put("error", "permission_denied")
-                    return obj.toString()
-                }
-
-                val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
-                val providers = lm.getProviders(true)
-                var best: Location? = null
-                for (p in providers) {
-                    @SuppressLint("MissingPermission")
-                    val loc = lm.getLastKnownLocation(p) ?: continue
-                    if (best == null || loc.accuracy < best.accuracy) {
-                        best = loc
-                    }
-                }
-                if (best != null) {
-                    obj.put("ok", true)
-                    obj.put("lat", best.latitude)
-                    obj.put("lon", best.longitude)
-                    obj.put("accuracy", best.accuracy.toDouble())
-                    if (best.hasAltitude()) obj.put("altitude", best.altitude)
-                    obj.put("timestamp", best.time)
-                } else {
-                    obj.put("ok", false)
-                    obj.put("error", "no_fix")
-                }
-            } catch (e: Exception) {
+            val loc = latestLocation
+            if (loc != null) {
+                obj.put("ok", true)
+                obj.put("lat", loc.latitude)
+                obj.put("lon", loc.longitude)
+                obj.put("accuracy", loc.accuracy.toDouble())
+                if (loc.hasAltitude()) obj.put("altitude", loc.altitude)
+                obj.put("timestamp", loc.time)
+            } else {
                 obj.put("ok", false)
-                obj.put("error", e.message ?: "error")
+                obj.put("error", "waiting_for_fix")
             }
             return obj.toString()
         }
